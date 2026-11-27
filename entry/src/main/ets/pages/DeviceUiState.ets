@@ -1,8 +1,7 @@
-import { SensorProfile, SensorAlgo, DeviceInfo } from 'sensor';
+import { SensorProfile, DeviceInfo } from 'sensor';
 import { LiveFilter } from '../dsp/LiveFilter';
 import { SpectrumResult } from '../dsp/SpectrumCompute';
 import { RingBuffer } from './RingBuffer';
-import fs from '@ohos.file.fs';
 
 const POWER_STABLE_BAND: number = 4;
 
@@ -43,75 +42,6 @@ export class DeviceUiState {
   workletActive: boolean = false;
   dspChannels: Map<number, Float32Array[]> = new Map<number, Float32Array[]>();
   dspSpectra: Map<string, SpectrumResult | null> = new Map<string, SpectrumResult | null>();
-  relax: RingBuffer = new RingBuffer();
-  algo: SensorAlgo | null = null;
-  algoCreating: boolean = false;
-  algoCloneMode: boolean = false;
-  lastRelaxStep: number = 0;
-  lastRelaxTimestamp: number = -1.0;
-  algoResetGeneration: number = 0;
-  algoCsvFd: number = -1;
-  algoCsvPath: string = '';
-
-  private algoCreateSeq: number = 0;
-
-  async recreateAlgo(cloneMode: boolean): Promise<void> {
-    this.algoCloneMode = cloneMode;
-    this.algoResetGeneration++;
-    this.lastRelaxStep = 0;
-    this.lastRelaxTimestamp = -1.0;
-    this.relax.clear();
-    const prev: SensorAlgo | null = this.algo;
-    this.algo = null;
-    if (prev !== null) {
-      prev.destroy();
-    }
-    const seq: number = ++this.algoCreateSeq;
-    this.algoCreating = true;
-    try {
-      const algo: SensorAlgo = new SensorAlgo();
-      const ok: boolean = await algo.init();
-      if (ok) {
-        await algo.setParam('CLONE', cloneMode ? 'True' : 'False');
-        await algo.setParam('EEG_REFRESH_RATE', '1');
-      }
-      if (seq !== this.algoCreateSeq) {
-        algo.destroy();
-        return;
-      }
-      if (ok) {
-        this.algo = algo;
-      } else {
-        algo.destroy();
-      }
-    } catch (err) {
-    } finally {
-      if (seq === this.algoCreateSeq) {
-        this.algoCreating = false;
-      }
-    }
-  }
-
-  closeAlgoCsv(): void {
-    if (this.algoCsvFd < 0) {
-      return;
-    }
-    try {
-      fs.closeSync(this.algoCsvFd);
-    } catch (err) {
-    }
-    this.algoCsvFd = -1;
-    this.algoCsvPath = '';
-  }
-
-  discardAlgo(): void {
-    this.algoCreateSeq++;
-    if (this.algo !== null) {
-      this.algo.destroy();
-      this.algo = null;
-    }
-  }
-
   applyPower(power: number): void {
     if (power < 0) {
       return;
@@ -178,13 +108,6 @@ export class DeviceUiState {
     this.workletActive = false;
     this.dspChannels.clear();
     this.dspSpectra.clear();
-    this.relax.clear();
-    this.lastRelaxStep = 0;
-    this.lastRelaxTimestamp = -1.0;
-    this.algoResetGeneration++;
-    if (this.algo !== null) {
-      this.algo.reset();
-    }
-    this.closeAlgoCsv();
+
   }
 }

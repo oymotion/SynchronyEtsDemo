@@ -2,7 +2,7 @@ import { worker, ThreadWorkerGlobalScope, MessageEvents } from '@kit.ArkTS';
 import { RingBuffer } from '../pages/RingBuffer';
 import { LiveFilter } from '../dsp/LiveFilter';
 import { computeSpectrum, SpectrumResult } from '../dsp/SpectrumCompute';
-import { DataType, dataTypeName, SensorProfile, SensorData, SensorAlgo } from 'sensor';
+import { DataType, dataTypeName, SensorProfile, SensorData } from 'sensor';
 
 const SPECTRUM_INTERVAL_MS: number = 200;
 const FRAME_INTERVAL_MS: number = 50;
@@ -62,86 +62,6 @@ const spectra: Map<string, SpectrumResult | null> = new Map<string, SpectrumResu
 const spectraAt: Map<string, number> = new Map<string, number>();
 
 let boundProfile: SensorProfile | null = null;
-
-let algo: SensorAlgo | null = null;
-let algoBindSeq: number = 0;
-let relaxStep: number = 0;
-let relaxTs: number = -1.0;
-let relaxPending: boolean = false;
-const relaxBuf: RingBuffer = new RingBuffer();
-
-function algoReset(): void {
-  if (algo !== null) {
-    algo.reset();
-  }
-  relaxBuf.clear();
-  relaxStep = 0;
-  relaxTs = -1.0;
-}
-
-function algoFeed(dataList: SensorData[]): void {
-  const a: SensorAlgo | null = algo;
-  if (a === null || !a.hasInit()) {
-    return;
-  }
-  for (const data of dataList) {
-    const type: number = data.getDataType();
-    if (type === DataType.NTF_EEG || type === DataType.NTF_IMU) {
-      a.pushSamples(dataList);
-      return;
-    }
-  }
-}
-
-function algoPoll(): void {
-  const a: SensorAlgo | null = algo;
-  if (a === null || relaxPending) {
-    return;
-  }
-  relaxPending = true;
-  a.getResult('NO_HEADER').then((result: string): void => {
-    relaxPending = false;
-    const fields: string[] = result.split('|');
-    if (fields.length !== 6) {
-      return;
-    }
-    const step: number = parseInt(fields[0], 10);
-    const timestamp: number = parseFloat(fields[1]);
-    const relax: number = parseFloat(fields[3]);
-    if (isNaN(step) || isNaN(timestamp) || isNaN(relax) || step === relaxStep) {
-      return;
-    }
-    if (step < relaxStep) {
-      relaxBuf.clear();
-      relaxTs = -1.0;
-    }
-    if (step > 0) {
-      relaxBuf.ensureSize(1, 50 * 5);
-      let slotCount: number = 1;
-      if (timestamp > 0 && relaxTs > 0) {
-        const dt: number = timestamp - relaxTs;
-        if (dt > 0) {
-          slotCount = Math.max(1, Math.min(Math.round(dt * 50), relaxBuf.length));
-        }
-      }
-      if (timestamp > 0) {
-        relaxTs = timestamp;
-      }
-      if (slotCount > 1) {
-        const column: Float32Array = new Float32Array(slotCount);
-        column.fill(relaxBuf.latest(0));
-        column[slotCount - 1] = relax;
-        relaxBuf.appendBatch([column]);
-      } else {
-        const single: Float32Array = new Float32Array(1);
-        single[0] = relax;
-        relaxBuf.appendBatch([single]);
-      }
-    }
-    relaxStep = step;
-    algoPoll();
-  });
-}
 
 let statBatches: number = 0;
 let statSamples: number = 0;
@@ -315,7 +235,6 @@ function handleBatch(dataType: number, sampleRate: number, channels: Float32Arra
 }
 
 function handleData(dataList: SensorData[]): void {
-  algoFeed(dataList);
   for (const data of dataList) {
     processStats(data);
     const type: number = data.getDataType();
@@ -345,11 +264,7 @@ function spectrumFor(key: string, channels: Float32Array[], rate: number, now: n
 
 function emitFrame(): void {
   const now: number = Date.now();
-  algoPoll();
   const waves: Record<string, Float32Array[]> = {};
-  if (relaxBuf.channelCount > 0 && relaxBuf.length > 0) {
-    waves['-1'] = relaxBuf.getAllChannels();
-  }
   buffers.forEach((buf: RingBuffer, type: number): void => {
     if (buf.channelCount > 0 && buf.length > 0) {
       const channels: Float32Array[] = buf.getAllChannels();
@@ -420,25 +335,6 @@ port.onmessage = (e: MessageEvents): void => {
       boundProfile.useWorker(null);
       boundProfile = null;
     }
-    const seq: number = ++algoBindSeq;
-    const newAlgo: SensorAlgo = new SensorAlgo();
-    newAlgo.init().then(async (ok: boolean): Promise<void> => {
-      if (seq !== algoBindSeq || !ok) {
-        newAlgo.destroy();
-        return;
-      }
-      try {
-        await newAlgo.setParam('CLONE', 'False');
-        await newAlgo.setParam('EEG_REFRESH_RATE', '1');
-        if (seq !== algoBindSeq) {
-          newAlgo.destroy();
-          return;
-        }
-        algo = newAlgo;
-      } catch (err) {
-        newAlgo.destroy();
-      }
-    });
     const profile: SensorProfile = new SensorProfile(BigInt((msg as BindMessage).handle), true);
     boundProfile = profile;
     profile.useWorker(port, (p: SensorProfile, dataList: SensorData[]): void => {
@@ -448,14 +344,6 @@ port.onmessage = (e: MessageEvents): void => {
     return;
   }
   if (msg.kind === 'unbind') {
-    algoBindSeq++;
-    if (algo !== null) {
-      algo.destroy();
-      algo = null;
-    }
-    relaxBuf.clear();
-    relaxStep = 0;
-    relaxTs = -1.0;
     if (boundProfile !== null) {
       boundProfile.useWorker(null);
       boundProfile = null;
@@ -484,7 +372,6 @@ port.onmessage = (e: MessageEvents): void => {
     spectra.clear();
     spectraAt.clear();
     liveFilter.reset();
-    algoReset();
     resetStats();
     return;
   }

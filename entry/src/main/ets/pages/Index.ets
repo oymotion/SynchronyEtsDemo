@@ -1,5 +1,5 @@
 import { worker, MessageEvents, ErrorEvent } from '@kit.ArkTS';
-import { SensorController, SensorProfile, SensorData, SensorAlgo, BleDevice, DeviceInfo,
+import { SensorController, SensorProfile, SensorData, BleDevice, DeviceInfo,
   DeviceState, DataType, deviceStateName, dataTypeName, MultiDeviceResult } from 'sensor';
 import { DeviceUiState } from './DeviceUiState';
 import { LogBrowser } from './LogBrowser';
@@ -21,7 +21,6 @@ const DATA_QUEUE_CAPACITY: number = 1000;
 const ROW_HEIGHT: number = 110;
 const CUBE_HEIGHT: number = 200;
 const SPECTRUM_INTERVAL_MS: number = 200;
-const RELAX_PLOT_TYPE: number = -1;
 
 const NTF_KEYS: string[] = ['NTF_EEG', 'NTF_IMPEDANCE', 'NTF_EMG', 'NTF_GEST', 'NTF_PPG', 'NTF_SPO2',
   'NTF_IMU', 'NTF_ANGLE'];
@@ -238,7 +237,6 @@ struct Index {
   private imuContext: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.imuSettings);
   private plotTimer: number = -1;
   private statsTimer: number = -1;
-  private relaxQueryPending: boolean = false;
   private dataQueue: QueuedBatch[] = [];
   private dspWorkers: Map<string, worker.ThreadWorker> = new Map<string, worker.ThreadWorker>();
 
@@ -253,7 +251,6 @@ struct Index {
     this.plotTimer = setInterval((): void => {
       this.drainDataQueue();
       this.drawTick();
-      this.refreshRelax();
     }, 50);
     this.statsTimer = setInterval((): void => {
       this.settleStats();
@@ -315,9 +312,6 @@ struct Index {
     }
     st.profile = profile;
     st.liveFilter.setBand(this.liveFilterBand);
-    if (st.algo === null && !st.algoCreating) {
-      st.recreateAlgo(this.cloneData);
-    }
     return st;
   }
 
@@ -334,8 +328,7 @@ struct Index {
 
   private refreshDemoTitle(): void {
     const backend: string = this.backendName.length > 0 ? ' | Backend: ' + this.backendName : '';
-    this.demoTitle = 'SensorEtsDemo v' + DEMO_VERSION + ' | SDK ' + this.controller.getVersion() +
-      ' | Algo ' + SensorAlgo.algoCapiVersion().toString() + backend;
+    this.demoTitle = 'SensorEtsDemo v' + DEMO_VERSION + ' | SDK ' + this.controller.getVersion() + backend;
   }
 
   private async refreshBackendName(): Promise<void> {
@@ -645,7 +638,7 @@ struct Index {
         st.streaming = isTransferring;
         this.appLog('App: data stream ' + (isTransferring ? 'ON' : 'OFF') + ' ' + st.mac, 'I', st);
         if (isTransferring) {
-          this.resetAlgo(st);
+          this.resetDsp(st);
         }
         this.updateRowMarks(st.mac, p.isReady() || p.getDeviceState() === DeviceState.CONNECTED,
           isTransferring);
@@ -699,7 +692,6 @@ struct Index {
     st.resetSession();
     this.dataQueue = this.dataQueue.filter((item: QueuedBatch): boolean => item.st !== st);
     if (st.isReplay) {
-      st.discardAlgo();
       this.states.delete(st.mac);
       this.removeRow(st.mac);
     } else if (st.mac === this.currentMac) {
@@ -822,7 +814,6 @@ struct Index {
         const currentLog: string = await p.getParam('DEBUG_LOG_PATH');
         if (currentLog.length > 0) {
           this.lastLogPaths.set(st.mac, currentLog);
-          this.openAlgoCsv(st, currentLog);
         }
       }
       if (this.binDataEnabled) {
@@ -1532,7 +1523,6 @@ struct Index {
   // ---- data ----
 
   private onData(st: DeviceUiState, dataList: SensorData[]): void {
-    this.feedAlgo(st, dataList);
     for (const data of dataList) {
       if (st.workletActive) {
         this.processBatch(st, data);
@@ -1546,137 +1536,12 @@ struct Index {
     }
   }
 
-  private feedAlgo(st: DeviceUiState, dataList: SensorData[]): void {
-    const algo: SensorAlgo | null = st.algo;
-    if (algo === null || !algo.hasInit()) {
-      return;
-    }
-    let supported: boolean = false;
-    for (const data of dataList) {
-      const type: number = data.getDataType();
-      if (type === DataType.NTF_EEG || type === DataType.NTF_IMU) {
-        supported = true;
-        break;
-      }
-    }
-    if (!supported) {
-      return;
-    }
-    algo.pushSamples(dataList, st.algoCloneMode ? 'CLONE' : '').then((ok: boolean): void => {
-      if (!ok) {
-        this.appLog('App: algo push batch failed', 'W', st);
-      }
-    });
-  }
-
-  private resetAlgo(st: DeviceUiState): void {
-    st.algoResetGeneration++;
-    st.lastRelaxStep = 0;
-    st.lastRelaxTimestamp = -1.0;
-    st.relax.clear();
+  private resetDsp(st: DeviceUiState): void {
     const w: worker.ThreadWorker | undefined = this.dspWorkers.get(st.mac);
     if (w !== undefined) {
       w.postMessage({ kind: 'reset', band: 0 });
     }
     this.dataQueue = this.dataQueue.filter((item: QueuedBatch): boolean => item.st !== st);
-    if (st.algo !== null) {
-      st.algo.reset();
-    }
-  }
-
-  private refreshRelax(): void {
-    const st: DeviceUiState | null = this.currentState();
-    if (st === null || st.algo === null || this.relaxQueryPending || st.workletActive) {
-      return;
-    }
-    if (st.info === null || st.info.ppgChannelCount <= 0) {
-      return;
-    }
-    const algo: SensorAlgo = st.algo;
-    const generation: number = st.algoResetGeneration;
-    this.relaxQueryPending = true;
-    algo.getResult('NO_HEADER').then((result: string): void => {
-      this.relaxQueryPending = false;
-      if (generation !== st.algoResetGeneration) {
-        this.refreshRelax();
-        return;
-      }
-      const fields: string[] = result.split('|');
-      if (fields.length !== 6) {
-        return;
-      }
-      const step: number = parseInt(fields[0], 10);
-      const timestamp: number = parseFloat(fields[1]);
-      const relax: number = parseFloat(fields[3]);
-      if (isNaN(step) || isNaN(timestamp) || isNaN(relax) || step === st.lastRelaxStep) {
-        return;
-      }
-      if (step < st.lastRelaxStep) {
-        st.relax.clear();
-        st.lastRelaxTimestamp = -1.0;
-      }
-      if (step > 0) {
-        st.relax.ensureSize(1, 50 * 5);
-        let slotCount: number = 1;
-        if (timestamp > 0 && st.lastRelaxTimestamp > 0) {
-          const dt: number = timestamp - st.lastRelaxTimestamp;
-          if (dt > 0) {
-            slotCount = Math.max(1, Math.min(Math.round(dt * 50), st.relax.length));
-          }
-        }
-        if (timestamp > 0) {
-          st.lastRelaxTimestamp = timestamp;
-        }
-        if (slotCount > 1) {
-          const column: Float32Array = new Float32Array(slotCount);
-          column.fill(st.relax.latest(0));
-          column[slotCount - 1] = relax;
-          st.relax.appendBatch([column]);
-        } else {
-          const single: Float32Array = new Float32Array(1);
-          single[0] = relax;
-          st.relax.appendBatch([single]);
-        }
-      }
-      if (step > 0 && st.algoCsvFd >= 0) {
-        const row: string = fields[0] + ',' + timestamp.toFixed(3) + ',' +
-          fields.slice(2).join(',') + '\n';
-        try {
-          fs.writeSync(st.algoCsvFd, row);
-        } catch (err) {
-        }
-      }
-      st.lastRelaxStep = step;
-      this.refreshRelax();
-    });
-  }
-
-  private openAlgoCsv(st: DeviceUiState, deviceLogPath: string): void {
-    if (deviceLogPath.length === 0 || deviceLogPath === 'True' || deviceLogPath === 'False') {
-      return;
-    }
-    const slash: number = deviceLogPath.lastIndexOf('/');
-    const dot: number = deviceLogPath.lastIndexOf('.');
-    const dir: string = slash >= 0 ? deviceLogPath.substring(0, slash + 1) : '';
-    const base: string = deviceLogPath.substring(slash + 1,
-      dot > slash + 1 ? dot : deviceLogPath.length);
-    if (base.length === 0) {
-      return;
-    }
-    const csvPath: string = dir + base + '.csv';
-    if (st.algoCsvFd >= 0 && st.algoCsvPath === csvPath) {
-      return;
-    }
-    st.closeAlgoCsv();
-    try {
-      const file: fs.File =
-        fs.openSync(csvPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      st.algoCsvFd = file.fd;
-      st.algoCsvPath = csvPath;
-      fs.writeSync(st.algoCsvFd, 'STEP,TIMESTAMP,VALID,RELAX,CONCENTRATE,POSITION\n');
-    } catch (err) {
-      this.appLog('App: cannot open algo CSV: ' + csvPath, 'W', st);
-    }
   }
 
   private drainDataQueue(): void {
@@ -1856,8 +1721,6 @@ struct Index {
     }
     const info: DeviceInfo | null = st.info;
     if (info !== null && info.ppgChannelCount > 0) {
-      plots.push({ title: 'RELAX', type: RELAX_PLOT_TYPE, channel: 0, spectrum: false,
-        range: [], impedance: false });
       plots.push({ title: 'fp1 (uV)', type: DataType.NTF_EEG, channel: 0, spectrum: true,
         range: [], impedance: true });
       plots.push({ title: 'fp2 (uV)', type: DataType.NTF_EEG, channel: 1, spectrum: true,
@@ -2011,19 +1874,9 @@ struct Index {
       const top: number = r * ROW_HEIGHT;
       const side: string[] = plot.impedance && st.impedanceEnabled ?
         this.impedanceSide(st, plot.channel) : ['', ''];
-      const pin: number =
-        plot.type === DataType.NTF_ANGLE || plot.type === RELAX_PLOT_TYPE ? r : plot.channel;
+      const pin: number = plot.type === DataType.NTF_ANGLE ? r : plot.channel;
       let channelData: Float32Array = new Float32Array(0);
-      if (plot.type === RELAX_PLOT_TYPE) {
-        if (st.workletActive) {
-          const rel: Float32Array[] | undefined = st.dspChannels.get(RELAX_PLOT_TYPE);
-          if (rel !== undefined && rel.length > 0) {
-            channelData = rel[0];
-          }
-        } else if (st.relax.length > 0) {
-          channelData = st.relax.getChannel(0);
-        }
-      } else if (st.workletActive) {
+      if (st.workletActive) {
         const chs: Float32Array[] | undefined = st.dspChannels.get(plot.type);
         if (chs !== undefined && plot.channel < chs.length) {
           channelData = chs[plot.channel];
@@ -2212,9 +2065,6 @@ struct Index {
             .onChange((isOn: boolean): void => {
               this.appLog('User: clone data ' + (isOn ? 'ON' : 'OFF'));
               this.cloneData = isOn;
-              this.states.forEach((st: DeviceUiState): void => {
-                st.recreateAlgo(isOn);
-              });
             })
         }
         .width('100%')
